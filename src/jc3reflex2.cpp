@@ -168,7 +168,8 @@ static const unsigned long long kAppId = 231313132ull;
 // mouse
 using PFN_GetDeviceState = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8A*, DWORD, LPVOID);
 static PFN_GetDeviceState oGetDeviceState;
-static IDirectInputDevice8A* g_mouse; static IDirectInputDevice8A* g_keyboard;
+static IDirectInputDevice8A* g_mouse; static IDirectInputDevice8A* g_keyboard; static IDirectInputDevice8A* g_probeDev;
+static bool g_reshadeHost;  // loaded by ReShade: it owns device creation, the swap chain and Present
 static std::mutex g_mouseMx;
 static long g_stashZ;                             // wheel counts we read early and still owe the game
 static long g_pendX, g_pendY;                     // counts the mouse produced that the game has not been given
@@ -1195,11 +1196,48 @@ static void handSlope(double t, double win, double& vx, double& vy) {   // least
 static bool lookAheadActive() {
     return S.lookAhead > 0 && S.warp && g_ngxReady && S.calibrated && nowMs() - g_lastCamT < 250;
 }
+// ---- autotest: a scripted mouse, fed to the game's own mouse reads, so a run can be repeated and measured exactly.
+// Started by a file JC3Reflex2_autotest.txt next to the game (its first line, if any: the FPS cap to use).
+static double g_autoStart;                    // 0: off
+static std::vector<float> g_autoX, g_autoY;   // scripted hand position in counts, one entry per ms
+static double g_autoUsedX, g_autoUsedY;       // scripted counts already handed out
+static const double kAutoLenMs = 10500;
+static void autoBuild() {
+    int n = int(kAutoLenMs) + 2; g_autoX.assign(n, 0); g_autoY.assign(n, 0);
+    auto ramp = [](double t, double a, double b, double r) { return t < a || t >= b ? 0.0 : std::min(1.0, (t - a) / r); };
+    double x = 0, y = 0;
+    for (int i = 1; i < n; i++) {
+        double t = i, vx = 0, vy = 0;   // counts per ms (1 count/ms is about 75 deg/s)
+        vx += 1.2 * ramp(t, 1000, 2000, 150);                 // steady medium turn, then a hard stop
+        vx += -2.4 * ramp(t, 2700, 3400, 80);                 // fast turn the other way...
+        vx += 2.0 * ramp(t, 3400, 3700, 1);                   // ...reversed at once
+        if (t >= 4500 && t < 7000) vx += 1.0 * sin(2 * 3.14159265 * (t - 4500) / 800.0);   // back and forth
+        if (t >= 7000 && t < 8000) vx += 3.0 * (t - 7000) / 1000.0;                         // speeding up, then a stop
+        if (t >= 8800 && t < 9800) { vx += 0.3; vy += 0.4; }  // slow diagonal
+        x += vx; y += vy; g_autoX[i] = float(x); g_autoY[i] = float(y);
+    }
+}
+static bool autoActive() { return g_autoStart > 0 && nowMs() - g_autoStart < kAutoLenMs; }
+// Scripted counts since the last call (caller holds g_mouseMx).
+static void autoTake(double t, long& dx, long& dy) {
+    double el = std::clamp(t - g_autoStart, 0.0, kAutoLenMs);
+    int i = int(el); double f = el - i;
+    double px = g_autoX[i] + (g_autoX[i + 1] - g_autoX[i]) * f, py = g_autoY[i] + (g_autoY[i + 1] - g_autoY[i]) * f;
+    dx = long(llround(px - g_autoUsedX)); dy = long(llround(py - g_autoUsedY));
+    g_autoUsedX += dx; g_autoUsedY += dy;
+}
 static HRESULT STDMETHODCALLTYPE hkGetDeviceState(IDirectInputDevice8A* d, DWORD cb, LPVOID p) {
     HRESULT hr = oGetDeviceState(d, cb, p);
     if (d == g_keyboard && SUCCEEDED(hr) && cb >= 256 && S.blockKeysFromGame) {
         static bool logged; if (!logged) { logged = true; logf("game reads the keyboard with DirectInput GetDeviceState"); }
         BYTE* k = (BYTE*)p; for (int vk : ourKeys()) { UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC); if (sc && sc < 256) k[sc] = 0; }
+    }
+    // (Loaded late, as a ReShade add-on can be: the game may have made its mouse before our hooks. Its mouse reads
+    // are the only ones of DIMOUSESTATE / DIMOUSESTATE2 size.)
+    if (!g_mouse && d != g_probeDev && SUCCEEDED(hr) && (cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2))) { g_mouse = d; logf("DirectInput mouse found by its reads"); }
+    if (d == g_mouse && !t_ourRead && cb >= 12 && autoActive()) {   // the scripted mouse in place of the real one
+        memset(p, 0, cb); hr = DI_OK;
+        std::lock_guard<std::mutex> lk(g_mouseMx); long ax, ay; autoTake(nowMs(), ax, ay); ((LONG*)p)[0] = ax; ((LONG*)p)[1] = ay;
     }
     if (d != g_mouse || t_ourRead || FAILED(hr) || cb < 12) return hr;
     LONG* m = (LONG*)p;
@@ -1242,8 +1280,9 @@ static void sampleMouseEarly() {
     t_ourRead = true;
     HRESULT hr = oGetDeviceState(g_mouse, sizeof(st), &st);
     t_ourRead = false;
-    if (FAILED(hr)) return;
     std::lock_guard<std::mutex> lk(g_mouseMx);
+    if (autoActive()) { long ax, ay; autoTake(nowMs(), ax, ay); st.lX = ax; st.lY = ay; st.lZ = 0; }
+    else if (FAILED(hr)) return;
     g_actualX += st.lX; g_actualY += st.lY; g_stashZ += st.lZ;
     g_pendX = long(g_actualX - g_consumedX); g_pendY = long(g_actualY - g_consumedY);
     pushVel(nowMs());
@@ -1391,7 +1430,7 @@ static void drawOverlay() {
         ImGui::Text("GPU tail after Present %.1f ms", g_latGpuTail);
         ImGui::Text("Warp this frame  yaw %+.2f  pitch %+.2f deg", g_lastWarpYawDeg, g_lastWarpPitchDeg);
         ImGui::Text("Strength %.0f%% (forward limit %.1f deg)   limit %.0f deg   character mask %s", S.strength * 100, S.maxWarpDeg * S.strength, S.maxWarpDeg, !S.characterMask ? "off" : g_maskFromStencil ? "on (exact, stencil)" : "on (approximate)");
-        ImGui::Text("Look-ahead %s  lead %.0f + %.1f ms (residual %+.1f ms)", lookAheadActive() ? "active" : S.lookAhead > 0 ? "standby" : "off", g_pollIntervalMs * S.lookAhead, g_extraLeadMs, g_leadResidualMs);
+        ImGui::Text("Look-ahead %s  lead %.0f ms, accel %.2f%s", lookAheadActive() ? "active" : S.lookAhead > 0 ? "standby" : "off", S.lookAheadMs * S.lookAhead, S.accelWeight, autoActive() ? "   AUTOTEST RUNNING" : "");
         ImGui::Text("Sensitivity  %.3g / %.3g mdeg per count", XMConvertToDegrees(S.yawPerCount) * 1000, XMConvertToDegrees(S.pitchPerCount) * 1000);
         if (S.pivotDistance > 0) ImGui::Text("Orbit pivot  %.1f m ahead (manual)", S.pivotDistance);
         else ImGui::Text("Orbit pivot  (%.2f, %.2f, %.2f) m (auto), player measured at %.1f m", g_pivotQ.x, g_pivotQ.y, -g_pivotQ.z, nowMs() - g_playerDistT < 250 ? g_playerDist : 0.f);
@@ -1659,12 +1698,17 @@ static void dumpRawR32(ID3D11Texture2D* t, const wchar_t* name) {
     stg->Release();
 }
 static double g_teleStart; static int g_dumps;
+static bool g_autoForceTele;
 static void maybeDumpFrames() {
     if (!g_tele || g_dumps >= 3 || !g_warpedThisFrame) return;
     double el = nowMs() - g_teleStart;
     double when[3] = {2000, 6500, 11000};
+    if (g_autoStart) {   // fixed moments of the script: mid-turn, just after the hard stop, just after the reversal
+        static const double at[3] = {1700, 2060, 3460};
+        if (nowMs() - g_autoStart < at[g_dumps]) return;
+    }
     // prefer a moment with a visible warp, but never skip a dump entirely
-    if (el < when[g_dumps] || (fabsf(g_lastWarpYawDeg) < 1.0f && el < when[g_dumps] + 1500)) return;
+    else if (el < when[g_dumps] || (fabsf(g_lastWarpYawDeg) < 1.0f && el < when[g_dumps] + 1500)) return;
     wchar_t n[64]; int k = g_dumps + 1;
     swprintf(n, 64, L"JC3Reflex2_dump%d_1_original.bmp", k); dumpTexture(g_hudless, n);
     swprintf(n, 64, L"JC3Reflex2_dump%d_2_nvidia_warp.bmp", k); dumpTexture(g_warped, n);
@@ -1714,12 +1758,28 @@ static void maybeDumpFrames() {
 }
 static void telemetry() {
     double t = nowMs();
-    if (keyPressed(S.keyTelemetry) && !g_tele) {
+    static double lastAutoCheck;
+    if (!g_tele && !g_autoStart && t - lastAutoCheck > 500) {
+        lastAutoCheck = t;
+        std::wstring f = g_dir + L"JC3Reflex2_autotest.txt";
+        if (FILE* af = _wfopen(f.c_str(), L"r")) {
+            int cap = -1; if (fscanf(af, "%d", &cap) != 1) cap = -1; fclose(af); DeleteFileW(f.c_str());
+            if (cap >= 0) { S.fpsCap = cap; applyReflex(); }
+            autoBuild(); g_autoUsedX = g_autoUsedY = 0; g_autoStart = t;
+            logf("autotest started (FPS cap %d)", S.fpsCap);
+        }
+    }
+    if (g_autoStart && !g_tele && t - g_autoStart < 100) g_autoForceTele = true;
+    if ((keyPressed(S.keyTelemetry) || g_autoForceTele) && !g_tele) {
+        g_autoForceTele = false;
         std::wstring p = g_dir + L"JC3Reflex2_telemetry.csv";
         g_tele = _wfopen(p.c_str(), L"w");
         if (g_tele) { fprintf(g_tele, "t_ms,frame,haveCam,captured,uiDraws,yaw,pitch,camx,camy,camz,pendX,pendY,consX,consY,lastPollAge,warped,warpYaw,warpPitch,kYaw,kPitch,qx,qy,qz,remYaw,remPitch,fpsCap,predX,actualX\n"); g_teleEnd = t + 15000; g_teleStart = t; g_dumps = 0; logf("telemetry started");
-            if (displayWarpWanted() && g_seqLeft <= 0) g_seqLeft = 90; }
+            if (g_autoStart) g_teleEnd = g_autoStart + kAutoLenMs;
+            else if (displayWarpWanted() && g_seqLeft <= 0) g_seqLeft = 90; }
     }
+    if (g_autoStart && g_seqLeft <= 0 && displayWarpWanted()) { static double seqFor; if (seqFor != g_autoStart && t - g_autoStart > 1850) { seqFor = g_autoStart; g_seqLeft = 90; } }
+    if (g_autoStart && t - g_autoStart > kAutoLenMs + 200) { g_autoStart = 0; logf("autotest done"); }
     if (!g_tele) return;
     float yaw = 0, pitch = 0; if (g_haveCam) yawPitchOf(g_camVi, yaw, pitch);
     long px, py; long long cx, cy; double lp;
@@ -1834,7 +1894,7 @@ static void displayRateLoop(IDXGISwapChain* sc) {
     static double lastLog;
     if (nowMs() - lastLog > 5000) { logf("display-rate warp: %d Hz display, %d fps cap, extra presents in the last second %d", displayHz(), S.fpsCap, g_extraPerSec); lastLog = nowMs(); }
 }
-static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+void jc3PresentBefore(IDXGISwapChain* sc, UINT flags) {
     if (sc != g_sc && !g_sc) g_sc = sc;
     if (sc == g_sc && !(flags & DXGI_PRESENT_TEST)) {
         if (!g_bb) sc->GetBuffer(0, IID_PPV_ARGS(&g_bb));
@@ -1888,7 +1948,8 @@ static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         marker(RENDERSUBMIT_END, g_nvFrame);
         marker(PRESENT_START, g_nvFrame);
     }
-    HRESULT hr = oPresent(sc, sync, flags);
+}
+void jc3PresentAfter(IDXGISwapChain* sc, UINT flags) {
     if (sc == g_sc && !(flags & DXGI_PRESENT_TEST)) {
         marker(PRESENT_END, g_nvFrame);
         double t = nowMs();
@@ -1912,18 +1973,36 @@ static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         static int missing; if (g_haveCam) missing = 0; else if (++missing > 60) { g_camCB = nullptr; missing = 0; }
         g_haveCam = false; g_captured = false; g_uiDraws = 0; g_prevRT0 = nullptr; g_drawsSinceBind = 0; g_bbBound = false; g_nMaps = 0;
     }
+}
+static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    jc3PresentBefore(sc, flags);
+    HRESULT hr = oPresent(sc, sync, flags);
+    jc3PresentAfter(sc, flags);
     return hr;
 }
 using PFN_ResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 static PFN_ResizeBuffers oResizeBuffers;
+void jc3SwapchainReleasing(IDXGISwapChain* sc) {   // before a resize or the swap chain's end
+    if (sc != g_sc) return;
+    if (g_ctx) g_ctx->Flush();
+    releaseSized(); rel(g_bb);
+    if (g_imgui) ImGui_ImplDX11_InvalidateDeviceObjects();
+}
 static HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
-    if (sc == g_sc) {
-        if (g_ctx) g_ctx->Flush();
-        releaseSized(); rel(g_bb);
-        if (g_imgui) ImGui_ImplDX11_InvalidateDeviceObjects();
-        logf("ResizeBuffers %ux%u", w, h);
-    }
+    if (sc == g_sc) { jc3SwapchainReleasing(sc); logf("ResizeBuffers %ux%u", w, h); }
     return oResizeBuffers(sc, n, w, h, f, fl);
+}
+// ReShade: the game's swap chain (the real one under ReShade's). Extra frames are presented on it directly.
+void jc3Swapchain(IDXGISwapChain* sc) {
+    if (g_sc && g_sc != sc) return;
+    g_sc = sc;
+    if (!oPresent) oPresent = (PFN_Present)vfn(sc, 8);
+    DXGI_SWAP_CHAIN_DESC d{}; sc->GetDesc(&d);
+    logf("swap chain %ux%u fmt=%u (from ReShade)", d.BufferDesc.Width, d.BufferDesc.Height, d.BufferDesc.Format);
+    if (d.OutputWindow && !g_origWndProc && S.blockKeysFromGame) {
+        g_hwnd = d.OutputWindow;
+        g_origWndProc = (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)hkWndProc);
+    }
 }
 
 using PFN_CreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -1944,7 +2023,10 @@ static HRESULT STDMETHODCALLTYPE hkCreateSwapChain(IDXGIFactory* f, IUnknown* de
     return hr;
 }
 
-static void onDevice(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+static void hookDInputEarly();
+void jc3Device(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (g_dev) return;
+    if (g_reshadeHost) hookDInputEarly();
     g_dev = dev; g_ctx = ctx;
     dev->QueryInterface(IID_PPV_ARGS(&g_dev1));
     ctx->QueryInterface(IID_PPV_ARGS(&g_ctx1));
@@ -1976,9 +2058,8 @@ static void onDevice(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dx)))) {
         dx->GetAdapter(&ad);
         DXGI_ADAPTER_DESC ds; ad->GetDesc(&ds); logf("adapter: %ls (vendor 0x%04X)", ds.Description, ds.VendorId);
-        ad->GetParent(IID_PPV_ARGS(&f));
-        MH_CreateHook(vfn(f, 10), (void*)hkCreateSwapChain, (void**)&oCreateSwapChain);
-        f->Release(); ad->Release(); dx->Release();
+        if (!g_reshadeHost) { ad->GetParent(IID_PPV_ARGS(&f)); MH_CreateHook(vfn(f, 10), (void*)hkCreateSwapChain, (void**)&oCreateSwapChain); f->Release(); }
+        ad->Release(); dx->Release();
     }
     MH_EnableHook(MH_ALL_HOOKS);
     g_nvapi = NvAPI_Initialize() == NVAPI_OK;
@@ -1994,37 +2075,60 @@ static HRESULT WINAPI hkD3D11CreateDevice(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HM
     HRESULT hr = oD3D11CreateDevice(a, t, s, fl, fls, n, sdk, dev, lvl, ctx);
     if (hr == S_OK && dev && *dev && !g_dev) {
         ID3D11DeviceContext* c; (*dev)->GetImmediateContext(&c); c->Release();
-        onDevice(*dev, c);
+        jc3Device(*dev, c);
     }
     return hr;
 }
 
-BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(h);
-        wchar_t path[MAX_PATH]; GetModuleFileNameW(h, path, MAX_PATH);
-        g_dir = path; g_dir = g_dir.substr(0, g_dir.find_last_of(L"\\/") + 1);
-        g_ini = g_dir + L"JC3Reflex2.ini";
-        g_log = _wfopen((g_dir + L"JC3Reflex2.log").c_str(), L"w");
-        loadSettings();
-        if (S.discovery) discoveryInit();
-        logf("JC3Reflex2 loaded (warp=%d reflex=%d calibrated=%d)", S.warp, S.reflexMode, S.calibrated);
-        g_pollSecStart = nowMs();
-        MH_Initialize();
-        LoadLibraryW(L"d3d11.dll");
-        LoadLibraryW(L"dinput8.dll");
-        MH_CreateHookApi(L"d3d11", "D3D11CreateDevice", (void*)hkD3D11CreateDevice, (void**)&oD3D11CreateDevice);
-        MH_CreateHookApi(L"dinput8", "DirectInput8Create", (void*)hkDirectInput8Create, (void**)&oDirectInput8Create);
-        if (S.blockKeysFromGame) {  // experimental, off by default
-            MH_CreateHookApi(L"user32", "GetKeyState", (void*)hkGetKeyState, (void**)&oGetKeyState);
-            MH_CreateHookApi(L"user32", "PeekMessageA", (void*)hkPeekMessageA, (void**)&oPeekMessageA);
-            MH_CreateHookApi(L"user32", "PeekMessageW", (void*)hkPeekMessageW, (void**)&oPeekMessageW);
-            MH_CreateHookApi(L"user32", "GetMessageA", (void*)hkGetMessageA, (void**)&oGetMessageA);
-            MH_CreateHookApi(L"user32", "GetMessageW", (void*)hkGetMessageW, (void**)&oGetMessageW);
-        }
+// The mouse's GetDeviceState lives in dinput8.dll's device class: hooked through a device of our own, so it is
+// caught even when the game made its mouse before we were loaded.
+static void hookDInputEarly() {
+    HMODULE di = GetModuleHandleW(L"dinput8.dll"); if (!di) return;
+    auto create = (PFN_DirectInput8Create)GetProcAddress(di, "DirectInput8Create"); if (!create) return;
+    IDirectInput8A* in = nullptr;
+    if (FAILED((oDirectInput8Create ? oDirectInput8Create : create)(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A, (void**)&in, nullptr)) || !in) return;
+    IDirectInputDevice8A* dev = nullptr;
+    if (SUCCEEDED(in->CreateDevice(GUID_SysMouse, &dev, nullptr)) && dev) {
+        g_probeDev = dev;
+        if (!oGetDeviceState) MH_CreateHook(vfn(dev, 9), (void*)hkGetDeviceState, (void**)&oGetDeviceState);
+        if (!oGetDeviceData) MH_CreateHook(vfn(dev, 10), (void*)hkGetDeviceData, (void**)&oGetDeviceData);
         MH_EnableHook(MH_ALL_HOOKS);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        if (S.calibrated) { iniW(L"YawPerCount", S.yawPerCount); iniW(L"PitchPerCount", S.pitchPerCount); iniW(L"Calibrated", 1, true); }
+        logf("DirectInput device functions hooked");
+        // (the probe device is kept: g_probeDev is compared against, and releasing it changes nothing hooked)
     }
+    in->Release();
+}
+void jc3Init(HMODULE h, bool reshadeHost) {
+    g_reshadeHost = reshadeHost;
+    wchar_t path[MAX_PATH]; GetModuleFileNameW(h, path, MAX_PATH);
+    g_dir = path; g_dir = g_dir.substr(0, g_dir.find_last_of(L"\\/") + 1);
+    g_ini = g_dir + L"JC3Reflex2.ini";
+    g_log = _wfopen((g_dir + L"JC3Reflex2.log").c_str(), L"w");
+    loadSettings();
+    if (S.discovery) discoveryInit();
+    logf("JC3Reflex2 loaded%s (warp=%d reflex=%d calibrated=%d)", reshadeHost ? " as a ReShade add-on" : "", S.warp, S.reflexMode, S.calibrated);
+    g_pollSecStart = nowMs();
+    MH_Initialize();
+    LoadLibraryW(L"d3d11.dll");
+    LoadLibraryW(L"dinput8.dll");
+    if (!reshadeHost) MH_CreateHookApi(L"d3d11", "D3D11CreateDevice", (void*)hkD3D11CreateDevice, (void**)&oD3D11CreateDevice);
+    MH_CreateHookApi(L"dinput8", "DirectInput8Create", (void*)hkDirectInput8Create, (void**)&oDirectInput8Create);
+    if (S.blockKeysFromGame) {  // experimental, off by default
+        MH_CreateHookApi(L"user32", "GetKeyState", (void*)hkGetKeyState, (void**)&oGetKeyState);
+        MH_CreateHookApi(L"user32", "PeekMessageA", (void*)hkPeekMessageA, (void**)&oPeekMessageA);
+        MH_CreateHookApi(L"user32", "PeekMessageW", (void*)hkPeekMessageW, (void**)&oPeekMessageW);
+        MH_CreateHookApi(L"user32", "GetMessageA", (void*)hkGetMessageA, (void**)&oGetMessageA);
+        MH_CreateHookApi(L"user32", "GetMessageW", (void*)hkGetMessageW, (void**)&oGetMessageW);
+    }
+    MH_EnableHook(MH_ALL_HOOKS);
+}
+void jc3Shutdown() {
+    if (S.calibrated) { iniW(L"YawPerCount", S.yawPerCount); iniW(L"PitchPerCount", S.pitchPerCount); iniW(L"Calibrated", 1, true); }
+}
+#ifndef JC3_RESHADE
+BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(h); jc3Init(h, false); }
+    else if (reason == DLL_PROCESS_DETACH) jc3Shutdown();
     return TRUE;
 }
+#endif
