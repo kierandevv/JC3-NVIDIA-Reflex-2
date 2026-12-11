@@ -324,3 +324,238 @@ static void cameraControlFrame() {
     }
     if (g_ctlFrames >= 30) { g_ctlFrames = 0; g_ctlIndex++; }   // let the game restore it before the next test
 }
+
+// ---------------------------------------------------------------- 6. camera trace (read-only)
+// Started by a file JC3Reflex2_trace.txt next to the game. Finds every copy of the camera's rotation in writable
+// memory (as the world matrix Vi or the view matrix V, rows or columns), then watches each for 250 ms with a
+// hardware write watchpoint and logs every distinct writing instruction with its call stack. Writes nothing.
+struct TraceHit { uintptr_t rip; uintptr_t stack[12]; int n; DWORD tid; };
+static std::vector<TraceHit> g_traceHits; static std::mutex g_traceMx;
+static int captureStackFrom(CONTEXT c, uintptr_t* out, int max) {
+    int n = 0;
+    for (; n < max; n++) {
+        out[n] = (uintptr_t)c.Rip;
+        DWORD64 imageBase = 0; PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &imageBase, nullptr);
+        if (!fe) { if (!c.Rsp) break; c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; }   // leaf function
+        else { PVOID hd; DWORD64 ef; RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, c.Rip, fe, &c, &hd, &ef, nullptr); }
+        if (!c.Rip) { n++; break; }
+    }
+    return n;
+}
+static int captureStackSafe(CONTEXT* c, uintptr_t* out, int max) { __try { return captureStackFrom(*c, out, max); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; } }
+static LONG CALLBACK traceHandler(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (!(e->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t rip = (uintptr_t)e->ContextRecord->Rip;
+    bool have = false;
+    { std::lock_guard<std::mutex> lk(g_traceMx); for (auto& h : g_traceHits) if (h.rip == rip) { have = true; break; } }
+    if (!have) {
+        TraceHit h{}; h.rip = rip; h.tid = GetCurrentThreadId();
+        h.n = captureStackSafe(e->ContextRecord, h.stack, 12);
+        std::lock_guard<std::mutex> lk(g_traceMx); if (g_traceHits.size() < 16) g_traceHits.push_back(h);
+    }
+    e->ContextRecord->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static size_t scanRegionTriples(const Region& r, const float (*pat)[3], int npat, std::vector<std::pair<uintptr_t, int>>& out) {
+    size_t found = 0;
+    __try {
+        const float* p = (const float*)r.base; size_t n = r.size / 4;
+        for (size_t i = 0; i + 3 <= n; i++)
+            for (int k = 0; k < npat; k++)
+                if (fabsf(p[i] - pat[k][0]) < 1e-5f && fabsf(p[i + 1] - pat[k][1]) < 1e-5f && fabsf(p[i + 2] - pat[k][2]) < 1e-5f && out.size() < 300) { out.push_back({(uintptr_t)(p + i), k}); found++; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return found;
+}
+static std::atomic<bool> g_traceRunning;
+static void traceThread() {
+    static const char* kinds[] = {"Vi row0 (world matrix, row major)", "V row0 (view matrix, row major)"};
+    float pat[2][3] = {{g_camVi[0], g_camVi[1], g_camVi[2]}, {g_camV[0], g_camV[1], g_camV[2]}};
+    std::vector<std::pair<uintptr_t, int>> hits;
+    for (auto& r : writableRegions()) scanRegionTriples(r, pat, 2, hits);
+    dlogf("camera trace: %zu copies of the camera rotation found (V row0 %.5f %.5f %.5f)", hits.size(), pat[1][0], pat[1][1], pat[1][2]);
+    PVOID veh = AddVectoredExceptionHandler(1, traceHandler);
+    for (auto& h : hits) {
+        { std::lock_guard<std::mutex> lk(g_traceMx); g_traceHits.clear(); }
+        setDr0OnAllThreads(h.first, true);
+        Sleep(250);
+        setDr0OnAllThreads(h.first, false);
+        char b[96]; describeAddr(h.first, b, sizeof b);
+        std::lock_guard<std::mutex> lk(g_traceMx);
+        dlogf("%s [%s]: %zu writers", b, kinds[h.second], g_traceHits.size());
+        for (auto& w : g_traceHits) {
+            std::string line;
+            for (int i = 0; i < w.n; i++) { char d[96]; describeAddr(w.stack[i], d, sizeof d); line += i ? " <- " : "   "; line += d; }
+            dlogf("%s", line.c_str());
+        }
+    }
+    RemoveVectoredExceptionHandler(veh);
+    dlogf("camera trace done");
+    g_traceRunning = false;
+}
+static void traceFrame() {   // called every present
+    static double lastCheck; double t = nowMs();
+    if (g_traceRunning || t - lastCheck < 500) return;
+    lastCheck = t;
+    std::wstring f = g_dir + L"JC3Reflex2_trace.txt";
+    if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES || !g_haveCam) return;
+    DeleteFileW(f.c_str());
+    if (!g_dlog) discoveryInit();
+    g_traceRunning = true;
+    std::thread(traceThread).detach();
+}
+
+// ---------------------------------------------------------------- 7. view-setup probe (read-only)
+// JustCause3.exe+0x187430 sets up one render view (rcx) from a camera object (rdx); it runs once per render pass.
+// Started by JC3Reflex2_viewprobe.txt: hooks it for ~10 frames, counts calls and distinct cameras, and searches
+// the first camera object and its render view for the camera's matrices (V, Vi, VP rows/columns, position).
+using PFN_SetupView = void(__fastcall*)(void*, void*);
+static PFN_SetupView oSetupView; static void* g_setupViewTarget;
+static std::atomic<int> g_vpCalls; static std::mutex g_vpMx; static std::vector<std::pair<void*, int>> g_vpCams; static std::vector<void*> g_vpViews;
+static std::atomic<bool> g_vpOn; static uint8_t g_vpCamDump[0x1000], g_vpViewDump[0x1000]; static bool g_vpDumped; static void* g_vpCamPtr; static void* g_vpViewPtr;
+static bool safeCopy(void* dst, const void* src, size_t n) { __try { memcpy(dst, src, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+static DWORD g_renderTid;
+static void __fastcall hkSetupView(void* view, void* cam) {
+    oSetupView(view, cam);
+    g_renderTid = GetCurrentThreadId();
+    if (!g_vpOn) return;
+    g_vpCalls++;
+    std::lock_guard<std::mutex> lk(g_vpMx);
+    bool found = false; for (auto& c : g_vpCams) if (c.first == cam) { c.second++; found = true; }
+    if (!found && g_vpCams.size() < 32) g_vpCams.push_back({cam, 1});
+    if (std::find(g_vpViews.begin(), g_vpViews.end(), view) == g_vpViews.end() && g_vpViews.size() < 128) g_vpViews.push_back(view);
+    if (!g_vpDumped && cam) { g_vpDumped = safeCopy(g_vpCamDump, cam, sizeof g_vpCamDump) && safeCopy(g_vpViewDump, view, sizeof g_vpViewDump); g_vpCamPtr = cam; g_vpViewPtr = view; }
+}
+static void vpSearch(const char* what, const uint8_t* buf, size_t bytes) {
+    surveyPrepare();   // V, Vi, P, VP, inverses: rows and columns, and the camera position
+    const float* f = (const float*)buf; size_t n = bytes / 4;
+    std::string hits;
+    for (size_t j = 0; j + 3 <= n; j++)
+        for (auto& sv : g_surveyVecs) {
+            int len = std::isnan(sv.v[3]) ? 3 : 4; if (j + len > n) continue;
+            bool ok = true;
+            for (int k = 0; k < len && ok; k++) { float a = f[j + k], b = sv.v[k]; ok = fabsf(a - b) <= 1e-4f + 2e-3f * fabsf(b); }
+            if (ok) { char t[64]; snprintf(t, 64, " [0x%zX: %s]", j * 4, sv.name); hits += t; }
+        }
+    dlogf("%s:%s", what, hits.empty() ? " no camera matrices" : hits.c_str());
+}
+static void viewProbeFrame() {   // called every present
+    static int frames; static double lastCheck; double t = nowMs();
+    if (g_vpOn) {
+        if (++frames < 10) return;
+        g_vpOn = false; MH_DisableHook(g_setupViewTarget);
+        std::lock_guard<std::mutex> lk(g_vpMx);
+        dlogf("view probe: %d SetupView calls in 10 frames, %zu distinct render views, %zu distinct cameras", g_vpCalls.load(), g_vpViews.size(), g_vpCams.size());
+        for (auto& c : g_vpCams) { char b[96]; describeAddr((uintptr_t)c.first, b, sizeof b); dlogf("   camera %s: %d calls", b, c.second); }
+        if (g_vpDumped) {
+            char b[96]; describeAddr((uintptr_t)g_vpCamPtr, b, sizeof b); dlogf("first camera object %s", b);
+            vpSearch("camera object (0x1000 bytes)", g_vpCamDump, sizeof g_vpCamDump);
+            vpSearch("its render view (0x1000 bytes)", g_vpViewDump, sizeof g_vpViewDump);
+            FILE* f = _wfopen((g_dir + L"JC3Reflex2_camobj.bin").c_str(), L"wb"); if (f) { fwrite(g_vpCamDump, 1, sizeof g_vpCamDump, f); fwrite(g_vpViewDump, 1, sizeof g_vpViewDump, f); fwrite(g_camV, 4, 16, f); fwrite(g_camVi, 4, 16, f); fwrite(g_camP, 4, 16, f); fclose(f); }
+        }
+        if (g_vpDumped && !g_traceRunning) {
+            g_traceRunning = true; uintptr_t cam = (uintptr_t)g_vpCamPtr;
+            std::thread([cam] {
+                static const int offs[] = {0x14, 0x54, 0x94, 0xD4, 0x214, 0x2D4, 0x394, 0x5C8, 0x7E0, 0x560};
+                PVOID veh = AddVectoredExceptionHandler(1, traceHandler);
+                for (int o : offs) {
+                    { std::lock_guard<std::mutex> lk(g_traceMx); g_traceHits.clear(); }
+                    setDr0OnAllThreads(cam + o, true); Sleep(400); setDr0OnAllThreads(cam + o, false);
+                    std::lock_guard<std::mutex> lk(g_traceMx);
+                    dlogf("camera object +0x%X: %zu writers", o, g_traceHits.size());
+                    for (auto& w : g_traceHits) {
+                        std::string line;
+                        for (int i = 0; i < w.n; i++) { char d[96]; describeAddr(w.stack[i], d, sizeof d); line += i ? " <- " : "   "; line += d; }
+                        dlogf("%s   (thread %lu%s)", line.c_str(), w.tid, w.tid == g_renderTid ? ", the render thread" : "");
+                    }
+                }
+                RemoveVectoredExceptionHandler(veh);
+                dlogf("camera object watch done");
+                g_traceRunning = false;
+            }).detach();
+        }
+        dlogf("view probe done");
+        return;
+    }
+    if (t - lastCheck < 500 || !g_haveCam) return;
+    lastCheck = t;
+    std::wstring fl = g_dir + L"JC3Reflex2_viewprobe.txt";
+    if (GetFileAttributesW(fl.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileW(fl.c_str());
+    if (!g_dlog) discoveryInit();
+    if (!g_setupViewTarget) {
+        g_setupViewTarget = (void*)(g_exeBase + 0x187430);
+        const uint8_t expect[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};   // mov [rsp+8],rbx; mov [rsp+10h],rsi
+        if (memcmp(g_setupViewTarget, expect, sizeof expect) != 0) { dlogf("view probe: SetupView bytes differ (another game version?), not hooked"); g_setupViewTarget = nullptr; return; }
+        if (MH_CreateHook(g_setupViewTarget, (void*)hkSetupView, (void**)&oSetupView) != MH_OK) { dlogf("view probe: hook failed"); g_setupViewTarget = nullptr; return; }
+    }
+    { std::lock_guard<std::mutex> lk(g_vpMx); g_vpCams.clear(); g_vpViews.clear(); g_vpDumped = false; }
+    g_vpCalls = 0; frames = 0; g_vpOn = true;
+    MH_EnableHook(g_setupViewTarget);
+    dlogf("view probe started");
+}
+
+// ---------------------------------------------------------------- 8. draw-ahead hook test
+// The game hands its camera to the renderer once per frame: JustCause3.exe+0xC47D8 copies 0x5B0 bytes of the game
+// camera into a render-only camera object and then calls +0xB3B80(renderCam, 1), which applies the projection jitter
+// and rebuilds the view-projection matrices from the view matrices. Turning the render copy's world and view
+// matrices just before that call turns everything the frame draws, while the game's own camera is left alone.
+// Test, started by JC3Reflex2_datest.txt holding a yaw in degrees: dumps the hudless frame unturned, then turned.
+using PFN_CamFinalize = void(__fastcall*)(void*, char);
+static PFN_CamFinalize oCamFinalize; static void* g_camFinalizeTarget; static uintptr_t g_handoverRet;
+static std::atomic<float> g_daTestYawRad{0};
+static std::atomic<int> g_daHandovers;
+static void turnRenderCamera(uint8_t* cam, float yaw, float pitch, const float* pivotW) {
+    // world matrices: rows right, up, forward, position (row-vector convention); turned about the world's up axis
+    // by yaw and about the camera's right axis by pitch, around pivotW (the camera position when null)
+    const int worldOffs[] = {0x14, 0x54, 0x94, 0xD4};
+    XMFLOAT4X4 w0; memcpy(&w0, cam + 0x14, 64);
+    XMVECTOR piv = pivotW ? XMVectorSet(pivotW[0], pivotW[1], pivotW[2], 1) : XMVectorSet(w0._41, w0._42, w0._43, 1);
+    XMVECTOR right = XMVector3Normalize(XMVectorSet(w0._11, w0._12, w0._13, 0));
+    XMMATRIX R = XMMatrixRotationAxis(right, pitch) * XMMatrixRotationY(yaw);
+    XMMATRIX T = XMMatrixTranslationFromVector(XMVectorNegate(piv)) * R * XMMatrixTranslationFromVector(piv);
+    for (int o : worldOffs) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, XMLoadFloat4x4(&m) * T); memcpy(cam + o, &m, 64); }
+    // view matrices: V' = Tinv * V
+    XMMATRIX Ti = XMMatrixInverse(nullptr, T);
+    const int viewOffs[] = {0x214, 0x2D4, 0x394};
+    for (int o : viewOffs) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, Ti * XMLoadFloat4x4(&m)); memcpy(cam + o, &m, 64); }
+}
+static void __fastcall hkCamFinalize(void* cam, char flag) {
+    if ((uintptr_t)_ReturnAddress() == g_handoverRet) {
+        g_daHandovers++;
+        float y = g_daTestYawRad.load();
+        if (y != 0) turnRenderCamera((uint8_t*)cam, y, 0, nullptr);
+    }
+    oCamFinalize(cam, flag);
+}
+static bool installCamFinalizeHook() {
+    if (g_camFinalizeTarget) return true;
+    if (!g_exeBase) { MODULEINFO mi{}; if (GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &mi, sizeof mi)) { g_exeBase = (uintptr_t)mi.lpBaseOfDll; g_exeEnd = g_exeBase + mi.SizeOfImage; } }
+    uint8_t* f = (uint8_t*)(g_exeBase + 0xB3B80); uint8_t* call = (uint8_t*)(g_exeBase + 0xC47E2);
+    const uint8_t fx[] = {0x40, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0x81, 0x5E, 0x05, 0x00, 0x00};   // push rsi; sub rsp,20h; movzx eax,[rcx+55Eh]
+    const uint8_t cx[] = {0xE8};
+    if (memcmp(f, fx, sizeof fx) || memcmp(call, cx, 1) || (uintptr_t)(call + 5 + *(int32_t*)(call + 1)) != (uintptr_t)f) { logf("draw-ahead: the game's camera hand-over code is not where expected (another game version?)"); return false; }
+    g_handoverRet = (uintptr_t)(call + 5);
+    if (MH_CreateHook(f, (void*)hkCamFinalize, (void**)&oCamFinalize) != MH_OK || MH_EnableHook(f) != MH_OK) { logf("draw-ahead: hook failed"); return false; }
+    g_camFinalizeTarget = f;
+    logf("draw-ahead: camera hand-over hooked");
+    return true;
+}
+static void drawAheadTestFrame() {   // every present
+    static int phase, frames; static float angle; static double lastCheck; double t = nowMs();
+    if (phase == 0) {
+        if (t - lastCheck < 500) return; lastCheck = t;
+        std::wstring fl = g_dir + L"JC3Reflex2_datest.txt";
+        FILE* f = _wfopen(fl.c_str(), L"r"); if (!f) return;
+        angle = 4; if (fscanf(f, "%f", &angle) != 1) angle = 4; fclose(f); DeleteFileW(fl.c_str());
+        if (!installCamFinalizeHook()) return;
+        phase = 1; frames = 0; g_daHandovers = 0;
+        return;
+    }
+    if (++frames < 5) return;
+    if (phase == 1) { dumpTexture(g_hudless, L"JC3Reflex2_da_0.bmp"); g_daTestYawRad = angle * 0.01745329f; phase = 2; frames = 0; return; }
+    if (phase == 2) { dumpTexture(g_hudless, L"JC3Reflex2_da_1.bmp"); float yaw, pitch; yawPitchOf(g_camVi, yaw, pitch);
+        logf("draw-ahead test: %.1f deg, %d hand-overs in 10 frames, constant-buffer yaw now %.3f deg", angle, g_daHandovers.load(), yaw * 57.29578f);
+        g_daTestYawRad = 0; phase = 3; frames = 0; return; }
+    if (phase == 3) { float yaw, pitch; yawPitchOf(g_camVi, yaw, pitch); logf("draw-ahead test: back to 0, constant-buffer yaw %.3f deg", yaw * 57.29578f); dumpTexture(g_hudless, L"JC3Reflex2_da_2.bmp"); phase = 0; }
+}

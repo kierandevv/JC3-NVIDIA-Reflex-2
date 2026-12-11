@@ -1004,8 +1004,77 @@ static void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* c, UINT a, UINT
 static void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { countDraw(c); oDrawIndexedInstanced(c, a, b, d, e, f); }
 static void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { countDraw(c); oDrawInstanced(c, a, b, d, e); }
 
+// ---- constant-buffer survey (diagnostics): which of the game's constant buffers carry the camera, and where.
+// Started by a file JC3Reflex2_cbsurvey.txt next to the game; covers one whole frame, written to JC3Reflex2_cbsurvey.log.
+static int g_surveyState;            // 0 off, 1 armed (starts at the next frame), 2 running this frame
+static FILE* g_surveyLog; static int g_surveyN;
+struct SurveyVec { float v[4]; char name[24]; };
+static std::vector<SurveyVec> g_surveyVecs;
+static void surveyPrepare() {
+    g_surveyVecs.clear();
+    XMMATRIX P = XMLoadFloat4x4((XMFLOAT4X4*)g_camP), V = XMLoadFloat4x4((XMFLOAT4X4*)g_camV), Vi = XMLoadFloat4x4((XMFLOAT4X4*)g_camVi);
+    struct M { XMMATRIX m; const char* n; } ms[] = {{P, "P"}, {V, "V"}, {Vi, "Vi"}, {V * P, "VP"}, {P * V, "PV"},
+        {XMMatrixInverse(nullptr, V * P), "invVP"}, {XMMatrixInverse(nullptr, P * V), "invPV"}, {XMMatrixInverse(nullptr, P), "invP"}};
+    for (auto& m : ms) for (int tr = 0; tr < 2; tr++) {
+        XMFLOAT4X4 f; XMStoreFloat4x4(&f, tr ? XMMatrixTranspose(m.m) : m.m);
+        for (int r = 0; r < 4; r++) {
+            SurveyVec sv; memcpy(sv.v, &f.m[r][0], 16);
+            float n2 = sv.v[0] * sv.v[0] + sv.v[1] * sv.v[1] + sv.v[2] * sv.v[2] + sv.v[3] * sv.v[3];
+            int nz = 0; for (float x : sv.v) if (fabsf(x) > 1e-3f) nz++;
+            if (n2 < 1e-4f || nz < 2) continue;   // a bare axis or zero row says nothing
+            snprintf(sv.name, sizeof sv.name, "%s %s%d", m.n, tr ? "col" : "row", r);
+            g_surveyVecs.push_back(sv);
+        }
+    }
+    SurveyVec pos{}; memcpy(pos.v, &g_camVi[12], 12); pos.v[3] = NAN; strcpy(pos.name, "camera pos");
+    g_surveyVecs.push_back(pos);
+}
+static void surveyBuffer(ID3D11Resource* r, const void* data, UINT bytes, const char* how) {
+    if (g_surveyState != 2 || !g_surveyLog || !data) return;
+    const float* f = (const float*)data; UINT n = bytes / 4;
+    g_surveyN++;
+    std::string hits;
+    for (UINT j = 0; j + 3 <= n; j++)
+        for (auto& sv : g_surveyVecs) {
+            int len = std::isnan(sv.v[3]) ? 3 : 4; if (j + len > n) continue;
+            bool ok = true;
+            for (int k = 0; k < len && ok; k++) { float a = f[j + k], b = sv.v[k]; ok = fabsf(a - b) <= 1e-4f + 2e-3f * fabsf(b); }
+            if (ok) { char t[64]; snprintf(t, 64, " [%u: %s]", j * 4, sv.name); hits += t; }
+        }
+    D3D11_BUFFER_DESC d{}; ((ID3D11Buffer*)r)->GetDesc(&d);
+    if (!hits.empty()) fprintf(g_surveyLog, "#%d %s buffer %p size %u%s%s\n", g_surveyN, how, (void*)r, d.ByteWidth, r == g_camCB ? " (camera CB)" : "", hits.c_str());
+}
+static void surveyFrameBoundary() {   // called once per present
+    if (g_surveyState == 2) { fprintf(g_surveyLog, "end of frame: %d constant-buffer writes searched\n", g_surveyN); fclose(g_surveyLog); g_surveyLog = nullptr; g_surveyState = 0; logf("constant-buffer survey written"); }
+    if (g_surveyState == 1 && g_haveCam) {
+        g_surveyLog = _wfopen((g_dir + L"JC3Reflex2_cbsurvey.log").c_str(), L"w");
+        if (g_surveyLog) {
+            surveyPrepare(); g_surveyN = 0; g_surveyState = 2;
+            fprintf(g_surveyLog, "camera of the previous frame: pos %.3f %.3f %.3f\n", g_camVi[12], g_camVi[13], g_camVi[14]);
+        } else g_surveyState = 0;
+    }
+    static double lastCheck; double t = nowMs();
+    if (!g_surveyState && t - lastCheck > 500) {
+        lastCheck = t; std::wstring f = g_dir + L"JC3Reflex2_cbsurvey.txt";
+        if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) { DeleteFileW(f.c_str()); g_surveyState = 1; }
+    }
+}
+using PFN_UpdateSubresource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+static PFN_UpdateSubresource oUpdateSubresource;
+static void STDMETHODCALLTYPE hkUpdateSubresource(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* data, UINT rp, UINT dp) {
+    if (g_surveyState == 2 && c == g_ctx && !g_ourCalls && r && !box) {
+        D3D11_RESOURCE_DIMENSION dim; r->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) { D3D11_BUFFER_DESC d; ((ID3D11Buffer*)r)->GetDesc(&d); if (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) surveyBuffer(r, data, d.ByteWidth, "UpdateSubresource"); }
+    }
+    oUpdateSubresource(c, r, sub, box, data, rp, dp);
+}
+static struct { ID3D11Resource* r; void* p; UINT bytes; } g_surveyMaps[64]; static int g_nSurveyMaps;
 static HRESULT STDMETHODCALLTYPE hkMap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP t, UINT fl, D3D11_MAPPED_SUBRESOURCE* m) {
     HRESULT hr = oMap(c, r, sub, t, fl, m);
+    if (g_surveyState == 2 && SUCCEEDED(hr) && m && c == g_ctx && !g_ourCalls && t == D3D11_MAP_WRITE_DISCARD && g_nSurveyMaps < 64) {
+        D3D11_RESOURCE_DIMENSION dim; r->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) { D3D11_BUFFER_DESC d; ((ID3D11Buffer*)r)->GetDesc(&d); if (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) g_surveyMaps[g_nSurveyMaps++] = {r, m->pData, d.ByteWidth}; }
+    }
     if (SUCCEEDED(hr) && m && c == g_ctx && !g_haveCam && t == D3D11_MAP_WRITE_DISCARD) {
         bool cand = r == g_camCB;
         if (!cand && !g_camCB) {
@@ -1026,6 +1095,8 @@ static bool looksLikeCamera(const float* f) {
     return true;
 }
 static void STDMETHODCALLTYPE hkUnmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
+    if (g_surveyState == 2 && c == g_ctx)
+        for (int i = 0; i < g_nSurveyMaps; i++) if (g_surveyMaps[i].r == r) { surveyBuffer(r, g_surveyMaps[i].p, g_surveyMaps[i].bytes, "Map"); g_surveyMaps[i] = g_surveyMaps[--g_nSurveyMaps]; break; }
     if (c == g_ctx && g_nMaps) {
         for (int i = 0; i < g_nMaps; i++)
             if (g_maps[i].r == r) {
@@ -1918,6 +1989,10 @@ void jc3PresentBefore(IDXGISwapChain* sc, UINT flags) {
             S.fpsCap = caps[(i + 1) % 5]; saveToggles(); logf("FPS cap %d", S.fpsCap);
         }
         applyReflex();
+        surveyFrameBoundary();
+        traceFrame();
+        viewProbeFrame();
+        drawAheadTestFrame();
         if (g_haveCam) { calibrationAndPivotUpdate(); g_lastCamT = nowMs(); }
         g_presentCallT = nowMs();
         sampleMouseEarly();
@@ -2054,6 +2129,7 @@ void jc3Device(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     MH_CreateHook(vfn(ctx, 21), (void*)hkDrawInstanced, (void**)&oDrawInstanced);
     MH_CreateHook(vfn(ctx, 14), (void*)hkMap, (void**)&oMap);
     MH_CreateHook(vfn(ctx, 15), (void*)hkUnmap, (void**)&oUnmap);
+    MH_CreateHook(vfn(ctx, 48), (void*)hkUpdateSubresource, (void**)&oUpdateSubresource);
     IDXGIDevice* dx; IDXGIAdapter* ad; IDXGIFactory* f;
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dx)))) {
         dx->GetAdapter(&ad);
