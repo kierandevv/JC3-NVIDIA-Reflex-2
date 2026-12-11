@@ -525,6 +525,7 @@ static void __fastcall hkCamFinalize(void* cam, char flag) {
         g_daHandovers++;
         float y = g_daTestYawRad.load();
         if (y != 0) turnRenderCamera((uint8_t*)cam, y, 0, nullptr);
+        else drawAheadAtHandover((uint8_t*)cam);
     }
     oCamFinalize(cam, flag);
 }

@@ -57,7 +57,10 @@ struct Settings {
     float strength = 1.0f;
     float lookAhead = 1.0f;  // 0 = off, 1 = predict one full poll interval
     bool lookAheadAuto = false;  // old self-tuning lead (superseded by the fitted predictor)
-    float lookAheadMs = 38.f;    // prediction lead
+    float lookAheadMs = 38.f;    // prediction lead (input-level look-ahead)
+    bool drawAhead = true;       // turn the renderer's copy of the camera instead of feeding the game predicted counts
+    float drawAheadMaxDeg = 12.f;
+    bool drawAheadDebug = false;
     float accelWeight = 0.75f;   // acceleration term in the prediction
     int keyLookAhead = VK_F3;
     bool characterMask = true;
@@ -105,8 +108,12 @@ static void loadSettings() {
     S.keyDetails = iniI(L"KeyDetails", VK_F5); S.keyTelemetry = iniI(L"KeyTelemetry", VK_F10);
     S.keyFpsCap = iniI(L"KeyFpsCap", VK_F9); S.fpsCap = iniI(L"FpsCap", 0);
     S.pivotDistance = iniF(L"PivotDistance", 0); S.maxWarpDeg = iniF(L"MaxWarpDegrees", 25); S.strength = std::clamp(iniF(L"Strength", 1.f), 0.f, 1.f);
-    S.characterMask = iniI(L"CharacterMask", 1) != 0; S.lookAhead = std::clamp(iniF(L"LookAhead", 1.f), 0.f, 1.5f); S.lookAheadAuto = iniI(L"LookAheadAuto", 0) != 0; S.lookAheadMs = std::clamp(iniF(L"LookAheadMs", 38.f), 0.f, 80.f); S.accelWeight = std::clamp(iniF(L"LookAheadAccel", 0.75f), 0.f, 2.f); g_extraLeadMs = std::clamp(iniF(L"LookAheadExtraMs", 8.f), 0.f, 15.f); S.keyLookAhead = iniI(L"KeyLookAhead", VK_F3); S.blockKeysFromGame = iniI(L"HideHotkeysFromGame", 0) != 0; S.inpaint = iniI(L"Inpaint", 1) != 0; S.edgeBand = iniI(L"EdgeBand", 1) != 0; S.discovery = iniI(L"Discovery", 0) != 0; S.historyFill = iniI(L"HistoryFill", 1) != 0; S.stencilMask = iniI(L"StencilMask", 1) != 0; S.smoothMs = std::clamp(iniF(L"MouseSmoothMs", 12.f), 0.f, 40.f); S.maskGrowPx = std::clamp(iniF(L"MaskGrowPx", 6.f), 0.f, 16.f); S.displayWarp = iniI(L"DisplayRateWarp", 1) != 0; S.forceScatter = iniI(L"ForceScatterPath", 1) != 0; S.holdOnStop = iniI(L"HoldOnStop", 1) != 0; S.displayHz = iniI(L"DisplayHz", 0); S.leadBiasMs = std::clamp(iniF(L"LeadBiasMs", 4.f), -10.f, 10.f); S.keyInpaint = iniI(L"KeyInpaint", VK_F4); S.keyStrength = iniI(L"KeyStrength", VK_F11); S.overlayScale = iniF(L"OverlayScale", 1.4f);
+    S.characterMask = iniI(L"CharacterMask", 1) != 0; S.lookAhead = std::clamp(iniF(L"LookAhead", 1.f), 0.f, 1.5f); S.lookAheadAuto = iniI(L"LookAheadAuto", 0) != 0; S.lookAheadMs = std::clamp(iniF(L"LookAheadMs", 38.f), 0.f, 80.f); S.accelWeight = std::clamp(iniF(L"LookAheadAccel", 0.75f), 0.f, 2.f); S.drawAhead = iniI(L"DrawAhead", 1) != 0; S.drawAheadDebug = iniI(L"DrawAheadDebug", 0) != 0; S.drawAheadMaxDeg = std::clamp(iniF(L"DrawAheadMaxDegrees", 12.f), 1.f, 30.f); g_extraLeadMs = std::clamp(iniF(L"LookAheadExtraMs", 8.f), 0.f, 15.f); S.keyLookAhead = iniI(L"KeyLookAhead", VK_F3); S.blockKeysFromGame = iniI(L"HideHotkeysFromGame", 0) != 0; S.inpaint = iniI(L"Inpaint", 1) != 0; S.edgeBand = iniI(L"EdgeBand", 1) != 0; S.discovery = iniI(L"Discovery", 0) != 0; S.historyFill = iniI(L"HistoryFill", 1) != 0; S.stencilMask = iniI(L"StencilMask", 1) != 0; S.smoothMs = std::clamp(iniF(L"MouseSmoothMs", 12.f), 0.f, 40.f); S.maskGrowPx = std::clamp(iniF(L"MaskGrowPx", 6.f), 0.f, 16.f); S.displayWarp = iniI(L"DisplayRateWarp", 1) != 0; S.forceScatter = iniI(L"ForceScatterPath", 1) != 0; S.holdOnStop = iniI(L"HoldOnStop", 1) != 0; S.displayHz = iniI(L"DisplayHz", 0); S.leadBiasMs = std::clamp(iniF(L"LeadBiasMs", 4.f), -10.f, 10.f); S.keyInpaint = iniI(L"KeyInpaint", VK_F4); S.keyStrength = iniI(L"KeyStrength", VK_F11); S.overlayScale = iniF(L"OverlayScale", 1.4f);
     S.yawPerCount = iniF(L"YawPerCount", 0); S.pitchPerCount = iniF(L"PitchPerCount", 0); S.calibrated = iniI(L"Calibrated", 0);
+    // (measured on every recording: about -0.0013 rad per count on both axes; a saved value far from that is a bad
+    // calibration, and the default is safer)
+    if (!(fabsf(S.yawPerCount) > 3e-4f && fabsf(S.yawPerCount) < 6e-3f)) { S.yawPerCount = -0.0013f; S.calibrated = 1; }
+    if (!(fabsf(S.pitchPerCount) > 3e-4f && fabsf(S.pitchPerCount) < 6e-3f)) { S.pitchPerCount = -0.0013f; S.calibrated = 1; }
 }
 static void saveToggles() {
     iniW(L"FrameWarp", S.warp, true); iniW(L"ReflexMode", S.reflexMode, true); iniW(L"Overlay", S.overlay, true); iniW(L"Details", S.details, true); iniW(L"FpsCap", S.fpsCap, true); iniW(L"Strength", S.strength); iniW(L"CharacterMask", S.characterMask, true); iniW(L"LookAhead", S.lookAhead); iniW(L"Inpaint", S.inpaint, true);
@@ -129,6 +136,10 @@ static int g_drawsSinceBind, g_uiDraws;
 static ID3D11Resource* g_prevRT0;
 static ID3D11Resource* g_depthRes;     // scene depth, discovered each frame (bound with the backbuffer after SMAA)
 static float g_camP[16], g_camV[16], g_camVi[16];
+// With draw-ahead the frame is drawn from the game's camera turned a little further. g_camV/g_camVi are what was
+// drawn; g_camVG/g_camViG are the game's own camera of that frame (the turn taken back off), which is what the
+// mouse model, calibration and pivot learning must follow.
+static float g_camVG[16], g_camViG[16]; static float g_daFrameYaw, g_daFramePitch;
 static ID3D11Buffer* g_camCB;
 struct MapRec { ID3D11Resource* r; void* p; };
 static MapRec g_maps[8]; static int g_nMaps;
@@ -720,7 +731,11 @@ static float wrapPi(float a) { while (a > XM_PI) a -= XM_2PI; while (a < -XM_PI)
 static void calibrateWindows(float yaw, float pitch) {
     static struct { double t; float yaw, pitch; } ring[64]; static int head, count;
     static double sxyY, sxxY, sxyP, sxxP;
-    if (!sxxY) { const double W = 40.0 * 150 * 150; sxyY = S.yawPerCount * W; sxxY = W; sxyP = S.pitchPerCount * W; sxxP = W; }
+    if (!sxxY) {
+        if (!(fabsf(S.yawPerCount) > 3e-4f && fabsf(S.yawPerCount) < 6e-3f)) S.yawPerCount = -0.0013f;
+        if (!(fabsf(S.pitchPerCount) > 3e-4f && fabsf(S.pitchPerCount) < 6e-3f)) S.pitchPerCount = -0.0013f;
+        const double W = 40.0 * 150 * 150; sxyY = S.yawPerCount * W; sxxY = W; sxyP = S.pitchPerCount * W; sxxP = W;
+    }
     double t = nowMs();
     ring[head] = {t, yaw, pitch}; head = (head + 1) % 64; if (count < 64) count++;
     for (int k = 1; k < count; k++) {   // the camera sample ~50 ms ago
@@ -741,23 +756,31 @@ static void calibrateWindows(float yaw, float pitch) {
             }
         }
         double dyaw = wrapPi(yaw - ring[j].yaw), dp = pitch - ring[j].pitch;
-        if (fabs(dgx) > 10 && fabs(dyaw) < 1.0) { sxyY = sxyY * 0.998 + dyaw * dgx; sxxY = sxxY * 0.998 + dgx * dgx; }
-        if (fabs(dgy) > 10 && fabs(dp) < 0.6 && fabsf(pitch) < 1.0f && fabsf(ring[j].pitch) < 1.0f) { sxyP = sxyP * 0.998 + dp * dgy; sxxP = sxxP * 0.998 + dgy * dgy; }
+        // Only windows where the camera visibly followed the mouse: in menus, the map, cutscenes or a vehicle camera
+        // the mouse moves and the camera does not (or follows something else), and learning from that would pull the
+        // sensitivity towards zero. (A window turning less than a quarter of what the current estimate expects, or
+        // the wrong way, is not the mouse turning the camera.)
+        auto follows = [](double turned, double expected) { return turned * expected > 0 && fabs(turned) > 0.25 * fabs(expected) && fabs(turned) < 4 * fabs(expected); };
+        if (fabs(dgx) > 10 && fabs(dyaw) < 1.0 && follows(dyaw, S.yawPerCount * dgx)) { sxyY = sxyY * 0.998 + dyaw * dgx; sxxY = sxxY * 0.998 + dgx * dgx; }
+        if (fabs(dgy) > 10 && fabs(dp) < 0.6 && fabsf(pitch) < 1.0f && fabsf(ring[j].pitch) < 1.0f && follows(dp, S.pitchPerCount * dgy)) { sxyP = sxyP * 0.998 + dp * dgy; sxxP = sxxP * 0.998 + dgy * dgy; }
         break;
     }
-    S.yawPerCount = float(sxyY / sxxY); S.pitchPerCount = float(sxyP / sxxP); S.calibrated = 1;
+    auto plausible = [](double k) { return fabs(k) > 3e-4 && fabs(k) < 6e-3; };   // rad per count (measured: ~1.3e-3)
+    if (plausible(sxyY / sxxY)) S.yawPerCount = float(sxyY / sxxY);
+    if (plausible(sxyP / sxxP)) S.pitchPerCount = float(sxyP / sxxP);
+    S.calibrated = 1;
     static double lastSave; if (t - lastSave > 10000) { lastSave = t; iniW(L"YawPerCount", S.yawPerCount); iniW(L"PitchPerCount", S.pitchPerCount); iniW(L"Calibrated", 1, true); }
 }
 static void calibrationAndPivotUpdate() {
-    float yaw, pitch; yawPitchOf(g_camVi, yaw, pitch);
+    float yaw, pitch; yawPitchOf(g_camViG, yaw, pitch);
     calibrateWindows(yaw, pitch);
     // third-person pivot: c_i + q R_i = c_j + q R_j  ->  q (R_i - R_j) = c_j - c_i, solved by least squares
     if (g_prevCamValid) {
         float dyaw = fabsf(wrapPi(yaw - g_prevYaw)), dp = fabsf(pitch - g_prevPitch);
         if (dyaw + dp > XMConvertToRadians(0.4f) && dyaw + dp < XMConvertToRadians(20.f)) {
             float D[9], e[3];
-            for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) D[r * 3 + c] = g_prevVi[r * 4 + c] - g_camVi[r * 4 + c];
-            for (int c = 0; c < 3; c++) e[c] = g_camVi[12 + c] - g_prevVi[12 + c];
+            for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) D[r * 3 + c] = g_prevVi[r * 4 + c] - g_camViG[r * 4 + c];
+            for (int c = 0; c < 3; c++) e[c] = g_camViG[12 + c] - g_prevVi[12 + c];
             // q (1x3) * D (3x3) = e  ->  D^T q^T = e^T ; normal equations (D D^T) q = D e
             for (int i = 0; i < 9; i++) g_pvA[i] *= 0.995;
             for (int i = 0; i < 3; i++) g_pvB[i] *= 0.995;
@@ -785,7 +808,7 @@ static void calibrationAndPivotUpdate() {
             }
         }
     }
-    memcpy(g_prevVi, g_camVi, 64); g_prevYaw = yaw; g_prevPitch = pitch; g_prevCamValid = true;
+    memcpy(g_prevVi, g_camViG, 64); g_prevYaw = yaw; g_prevPitch = pitch; g_prevCamValid = true;
 }
 
 // Builds the target camera: the rendered camera orbited around the player by the not-yet-consumed mouse movement.
@@ -802,7 +825,7 @@ static float batchRemainder(float total, float turned) {
 }
 static void trackBatch() {
     if (!g_haveCam) { g_remYaw = g_remPitch = 0; return; }
-    float yaw, pitch; yawPitchOf(g_camVi, yaw, pitch);
+    float yaw, pitch; yawPitchOf(g_camViG, yaw, pitch);
     unsigned seq; long bx, by;
     { std::lock_guard<std::mutex> lk(g_mouseMx); seq = g_batchSeq; bx = g_batchX; by = g_batchY; }
     if (seq != g_batchSeen) {
@@ -844,6 +867,15 @@ static void velocity(double t, double winMs, double& vx, double& vy);
 // Display-rate warp state: the raw (unlimited) warp of the game frame and the hand position it was computed for.
 // Extra presents between game frames warp the same frame by that plus the hand's movement since.
 static float g_baseYaw, g_basePitch; static double g_baseHandX, g_baseHandY;
+// The point the third-person camera orbits (Rico), in camera space.
+static XMVECTOR orbitPivotQ() {
+    XMVECTOR q = S.pivotDistance > 0 ? XMVectorSet(0, 0, -S.pivotDistance, 0) : XMLoadFloat3(&g_pivotQ);
+    // the player's measured distance (from his own pixels) beats the learned one, especially when the camera mode
+    // changes (parachute, vehicles sit further back): keep the learned direction, use the measured distance
+    if (S.pivotDistance <= 0 && g_playerDistT > 0 && nowMs() - g_playerDistT < 250 && g_pivotQ.z < -0.1f)
+        q = XMVectorScale(q, g_playerDist / -g_pivotQ.z);
+    return q;
+}
 static bool buildTarget(float outTV[16], float outRV[16], float& yawDeg, float& pitchDeg, bool extra = false) {
     double px, py, lastPoll, hx, hy;
     {
@@ -880,8 +912,11 @@ static bool buildTarget(float outTV[16], float outRV[16], float& yawDeg, float& 
     { std::lock_guard<std::mutex> lk(g_mouseMx); velocity(nowMs(), 40.0, vx, vy); }
     float dirYaw = S.yawPerCount * (float)vx, dirPitch = S.pitchPerCount * (float)vy;   // hand direction (angle units)
     float full = XMConvertToRadians(std::max(S.maxWarpDeg, 1.f)), fwd = std::max(full * S.strength, XMConvertToRadians(1.f));
-    float ly = yaw * dirYaw > 0 ? fwd : full, lp = pitch * dirPitch > 0 ? fwd : full;
-    yaw = ly * tanhf(yaw / ly); pitch = lp * tanhf(pitch / lp);
+    {   // the limits apply to the warp itself: from the drawn camera (game camera + draw-ahead turn) to the target
+        float wy = yaw - g_daFrameYaw, wp = pitch - g_daFramePitch;
+        float ly = wy * dirYaw > 0 ? fwd : full, lp = wp * dirPitch > 0 ? fwd : full;
+        yaw = g_daFrameYaw + ly * tanhf(wy / ly); pitch = g_daFramePitch + lp * tanhf(wp / lp);
+    }
     // Hold on stop. When the hand stops, the game's camera still settles for ~90 ms (the look-ahead overshoot being
     // repaid, plus the game's own easing). The warp model cancels that only to within ~0.1-0.2 degrees, which shows
     // as a small wobble and a final click. So once the hand has been still for 20 ms the picture is held exactly
@@ -890,7 +925,7 @@ static bool buildTarget(float outTV[16], float outRV[16], float& yawDeg, float& 
     // correction fades out smoothly.
     {
         static bool locked; static float d0Y, d0P, corrY, corrP, lastGY, lastGP; static double lastT, lockT, camMoveT;
-        float gy, gp; yawPitchOf(g_camVi, gy, gp);
+        float gy, gp; yawPitchOf(g_camViG, gy, gp);
         double now = nowMs(), dt = std::clamp(now - lastT, 0.0, 50.0); lastT = now;
         if (!extra) { if (fabsf(wrapPi(gy - lastGY)) + fabsf(gp - lastGP) > XMConvertToRadians(0.005f)) camMoveT = now; lastGY = gy; lastGP = gp; }
         bool still;
@@ -906,16 +941,12 @@ static bool buildTarget(float outTV[16], float outRV[16], float& yawDeg, float& 
         }
         yaw += corrY; pitch += corrP;
     }
-    yawDeg = XMConvertToDegrees(yaw); pitchDeg = XMConvertToDegrees(pitch);
-    XMFLOAT4X4 Vi(g_camVi), V(g_camV);
+    yawDeg = XMConvertToDegrees(yaw - g_daFrameYaw); pitchDeg = XMConvertToDegrees(pitch - g_daFramePitch);   // the warp itself
+    XMFLOAT4X4 Vi(g_camViG), V(g_camV);   // target from the game's camera; drawn view as drawn (turned)
     XMFLOAT3 c(Vi._41, Vi._42, Vi._43);
     XMMATRIX Vr = XMMatrixTranslation(c.x, c.y, c.z) * XMLoadFloat4x4(&V);           // rebased world->view
     XMMATRIX Rr = XMLoadFloat4x4(&Vi); Rr.r[3] = XMVectorSet(0, 0, 0, 1);            // camera rotation (rows = axes)
-    XMVECTOR q = S.pivotDistance > 0 ? XMVectorSet(0, 0, -S.pivotDistance, 0) : XMLoadFloat3(&g_pivotQ);
-    // the player's measured distance (from his own pixels) beats the learned one, especially when the camera mode
-    // changes (parachute, vehicles sit further back): keep the learned direction, use the measured distance
-    if (S.pivotDistance <= 0 && g_playerDistT > 0 && nowMs() - g_playerDistT < 250 && g_pivotQ.z < -0.1f)
-        q = XMVectorScale(q, g_playerDist / -g_pivotQ.z);
+    XMVECTOR q = orbitPivotQ();
     XMVECTOR pivotW = XMVector3TransformNormal(q, Rr);
     // pitch about the camera's own x axis, yaw about world up (+y)
     XMMATRIX Rt = XMMatrixRotationX(pitch) * Rr * XMMatrixRotationY(yaw);
@@ -1124,8 +1155,21 @@ static bool isOurVK(WPARAM vk) { for (int k : ourKeys()) if ((WPARAM)k == vk) re
 static bool isOurDIK(DWORD dik) { for (int vk : ourKeys()) if (MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) == dik) return true; return false; }
 using PFN_GetDeviceData = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8A*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
 static PFN_GetDeviceData oGetDeviceData;
+static std::atomic<int> g_injBufPhase;   // scripted key, buffered reads: 1 press pending, 2 release pending
+static std::atomic<int> g_injKeyBuf; static std::atomic<double> g_injUntilBuf;
 static HRESULT STDMETHODCALLTYPE hkGetDeviceData(IDirectInputDevice8A* d, DWORD cb, LPDIDEVICEOBJECTDATA od, LPDWORD n, DWORD fl) {
+    DWORD cap = n ? *n : 0;
     HRESULT hr = oGetDeviceData(d, cb, od, n, fl);
+    if (d == g_keyboard && od && n && !(fl & DIGDD_PEEK) && cb >= sizeof(DIDEVICEOBJECTDATA) && g_injBufPhase) {
+        static bool logged; if (!logged) { logged = true; logf("game reads the keyboard with DirectInput GetDeviceData"); }
+        int ph = g_injBufPhase;
+        if (FAILED(hr)) *n = 0;
+        if (*n < cap && (ph == 1 || nowMs() > g_injUntilBuf)) {
+            auto* e = (DIDEVICEOBJECTDATA*)((BYTE*)od + *n * cb); memset(e, 0, cb);
+            e->dwOfs = (DWORD)g_injKeyBuf.load(); e->dwData = ph == 1 ? 0x80 : 0; e->dwTimeStamp = GetTickCount(); e->dwSequence = GetTickCount();
+            (*n)++; hr = DI_OK; g_injBufPhase = ph == 1 ? 2 : 0;
+        }
+    }
     if (d == g_keyboard && SUCCEEDED(hr) && od && n && *n && S.blockKeysFromGame && !(fl & DIGDD_PEEK)) {
         static bool logged; if (!logged) { logged = true; logf("game reads the keyboard with DirectInput GetDeviceData"); }
         DWORD w = 0;
@@ -1264,8 +1308,12 @@ static void handSlope(double t, double win, double& vx, double& vy) {   // least
     double den = n * stt - st * st;
     vx = den > 1e-9 ? (n * stx - st * sx) / den : 0; vy = den > 1e-9 ? (n * sty - st * sy) / den : 0;
 }
+static bool g_daHookedEarly;   // set once the camera hand-over is hooked
+static double g_daLeadMs = 25; static bool g_daHooked;
+static std::atomic<int> g_daTurned, g_daMatched, g_daMissed;
+static bool drawAheadWanted() { return S.drawAhead && S.lookAhead > 0 && S.warp && g_ngxReady && S.calibrated && nowMs() - g_lastCamT < 250; }
 static bool lookAheadActive() {
-    return S.lookAhead > 0 && S.warp && g_ngxReady && S.calibrated && nowMs() - g_lastCamT < 250;
+    return !(S.drawAhead && g_daHookedEarly) && S.lookAhead > 0 && S.warp && g_ngxReady && S.calibrated && nowMs() - g_lastCamT < 250;
 }
 // ---- autotest: a scripted mouse, fed to the game's own mouse reads, so a run can be repeated and measured exactly.
 // Started by a file JC3Reflex2_autotest.txt next to the game (its first line, if any: the FPS cap to use).
@@ -1297,8 +1345,25 @@ static void autoTake(double t, long& dx, long& dy) {
     dx = long(llround(px - g_autoUsedX)); dy = long(llround(py - g_autoUsedY));
     g_autoUsedX += dx; g_autoUsedY += dy;
 }
+// Scripted key presses (testing): JC3Reflex2_key.txt holding a DirectInput key code (decimal, or 0x hex), or
+// "mouse" for the left button, is pressed for 150 ms through the game's own input reads.
+static std::atomic<int> g_injKey{-1}; static std::atomic<double> g_injUntil{0};
+static void injectKeyFrame() {
+    static double lastCheck; double t = nowMs();
+    if (t - lastCheck < 300) return; lastCheck = t;
+    std::wstring f = g_dir + L"JC3Reflex2_key.txt";
+    FILE* kf = _wfopen(f.c_str(), L"r"); if (!kf) return;
+    char b[32] = {}; fgets(b, sizeof b, kf); fclose(kf); DeleteFileW(f.c_str());
+    int k = strncmp(b, "mouse", 5) == 0 ? 0x100 : (int)strtol(b, nullptr, 0);
+    if (k <= 0 || k > 0x100) return;
+    g_injKey = k; g_injUntil = t + 150; if (k < 0x100) { g_injKeyBuf = k; g_injUntilBuf = t + 150; g_injBufPhase = 1; } logf("scripted key 0x%X", k);
+}
 static HRESULT STDMETHODCALLTYPE hkGetDeviceState(IDirectInputDevice8A* d, DWORD cb, LPVOID p) {
     HRESULT hr = oGetDeviceState(d, cb, p);
+    if (g_injKey >= 0 && nowMs() < g_injUntil) {
+        if (d == g_keyboard && cb >= 256 && g_injKey < 0x100) { if (FAILED(hr)) memset(p, 0, cb); ((BYTE*)p)[g_injKey] = 0x80; hr = DI_OK; }
+        if (d == g_mouse && cb >= 16 && g_injKey == 0x100) { if (FAILED(hr)) memset(p, 0, cb); ((BYTE*)p)[12] = 0x80; hr = DI_OK; }
+    }
     if (d == g_keyboard && SUCCEEDED(hr) && cb >= 256 && S.blockKeysFromGame) {
         static bool logged; if (!logged) { logged = true; logf("game reads the keyboard with DirectInput GetDeviceState"); }
         BYTE* k = (BYTE*)p; for (int vk : ourKeys()) { UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC); if (sc && sc < 256) k[sc] = 0; }
@@ -1501,7 +1566,8 @@ static void drawOverlay() {
         ImGui::Text("GPU tail after Present %.1f ms", g_latGpuTail);
         ImGui::Text("Warp this frame  yaw %+.2f  pitch %+.2f deg", g_lastWarpYawDeg, g_lastWarpPitchDeg);
         ImGui::Text("Strength %.0f%% (forward limit %.1f deg)   limit %.0f deg   character mask %s", S.strength * 100, S.maxWarpDeg * S.strength, S.maxWarpDeg, !S.characterMask ? "off" : g_maskFromStencil ? "on (exact, stencil)" : "on (approximate)");
-        ImGui::Text("Look-ahead %s  lead %.0f ms, accel %.2f%s", lookAheadActive() ? "active" : S.lookAhead > 0 ? "standby" : "off", S.lookAheadMs * S.lookAhead, S.accelWeight, autoActive() ? "   AUTOTEST RUNNING" : "");
+        if (S.drawAhead && g_daHooked) ImGui::Text("Draw-ahead %s  lead %.1f ms, this frame %+.2f / %+.2f deg, matched %d missed %d%s", drawAheadWanted() ? "active" : "standby", g_daLeadMs, XMConvertToDegrees(g_daFrameYaw), XMConvertToDegrees(g_daFramePitch), g_daMatched.load(), g_daMissed.load(), autoActive() ? "   AUTOTEST RUNNING" : "");
+        else ImGui::Text("Look-ahead %s  lead %.0f ms, accel %.2f%s", lookAheadActive() ? "active" : S.lookAhead > 0 ? "standby" : "off", S.lookAheadMs * S.lookAhead, S.accelWeight, autoActive() ? "   AUTOTEST RUNNING" : "");
         ImGui::Text("Sensitivity  %.3g / %.3g mdeg per count", XMConvertToDegrees(S.yawPerCount) * 1000, XMConvertToDegrees(S.pitchPerCount) * 1000);
         if (S.pivotDistance > 0) ImGui::Text("Orbit pivot  %.1f m ahead (manual)", S.pivotDistance);
         else ImGui::Text("Orbit pivot  (%.2f, %.2f, %.2f) m (auto), player measured at %.1f m", g_pivotQ.x, g_pivotQ.y, -g_pivotQ.z, nowMs() - g_playerDistT < 250 ? g_playerDist : 0.f);
@@ -1732,6 +1798,80 @@ static void tuneLead() {
         g_leadNum = g_leadDen = 0; g_leadT0 = t;
     }
 }
+// ============================================================ draw-ahead
+// Once a frame the game hands its camera to the renderer (a render-only copy; see discovery.inl, section 8). The
+// copy is turned, around the orbit pivot, to where the hand is expected to be when the frame is presented: the
+// counts the game has not been given yet, the part of its newest batch its camera has not turned yet, and the
+// hand's speed carried over the measured time from hand-over to present. The game's own camera and aim are never
+// touched (unlike the input-level look-ahead, which has to feed the game predicted counts and pay them back).
+// Each turn is remembered with the view matrix it produced; at present the frame's turn is found by that view.
+struct DaEntry { double t; XMFLOAT4X4 T, Ti; float dy, dp, v[6]; bool used; };
+static DaEntry g_da[8]; static int g_daHead; static std::mutex g_daMx;
+static void drawAheadAtHandover(uint8_t* cam) {
+    double t = nowMs();
+    XMFLOAT4X4 w; memcpy(&w, cam + 0x14, 64);
+    float gyaw, gpitch; yawPitchOf(&w._11, gyaw, gpitch);
+    float dy = 0, dp = 0;
+    if (drawAheadWanted() && fabsf(gpitch) < 1.2f) {
+        sampleMouseEarly();
+        std::lock_guard<std::mutex> lk(g_mouseMx);
+        if (t - g_lastGamePoll < 120) {   // the game is reading the mouse (not a menu, map or cutscene)
+            double vx, vy; handSlope(t, 12.0, vx, vy);
+            double L = std::clamp(g_daLeadMs, 0.0, 60.0) * S.lookAhead;
+            double px = (double)g_actualX + vx * L - (double)g_consumedX, py = (double)g_actualY + vy * L - (double)g_consumedY;
+            float remY, remP;   // the newest batch's share the game camera has not turned yet
+            if (g_batchSeq != g_batchSeen) { remY = S.yawPerCount * g_batchX; remP = S.pitchPerCount * g_batchY; }
+            else { remY = batchRemainder(g_bYaw, wrapPi(gyaw - g_b0Yaw)); remP = batchRemainder(g_bPitch, gpitch - g_b0Pitch); }
+            float lim = XMConvertToRadians(S.drawAheadMaxDeg);
+            dy = std::clamp(S.yawPerCount * (float)px + remY, -lim, lim);
+            dp = std::clamp(S.pitchPerCount * (float)py + remP, -lim, lim);
+            dp = std::clamp(gpitch + dp, -1.25f, 1.25f) - gpitch;
+            static int dbg; if (S.drawAheadDebug && (++dbg % 15) == 0) logf("draw-ahead debug: px %.1f (v %.3f/ms, L %.1f) remY %.5f -> dy %.3f deg dp %.3f deg", px, vx, L, remY, XMConvertToDegrees(dy), XMConvertToDegrees(dp));
+        }
+    }
+    XMMATRIX T = XMMatrixIdentity();
+    if (dy != 0 || dp != 0) {
+        XMMATRIX Rr = XMLoadFloat4x4(&w); Rr.r[3] = XMVectorSet(0, 0, 0, 1);
+        XMVECTOR pos = XMVectorSet(w._41, w._42, w._43, 1);
+        XMVECTOR piv = XMVectorSetW(pos + XMVector3TransformNormal(orbitPivotQ(), Rr), 1);
+        XMVECTOR right = XMVector3Normalize(XMVectorSet(w._11, w._12, w._13, 0));
+        T = XMMatrixTranslationFromVector(XMVectorNegate(XMVectorSetW(piv, 0))) * XMMatrixRotationAxis(right, dp) * XMMatrixRotationY(dy) *
+            XMMatrixTranslationFromVector(XMVectorSetW(piv, 0));
+        XMMATRIX Ti = XMMatrixInverse(nullptr, T);
+        for (int o : {0x14, 0x54, 0x94, 0xD4}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, XMLoadFloat4x4(&m) * T); memcpy(cam + o, &m, 64); }
+        for (int o : {0x214, 0x2D4, 0x394}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, Ti * XMLoadFloat4x4(&m)); memcpy(cam + o, &m, 64); }
+        g_daTurned++;
+    }
+    std::lock_guard<std::mutex> lk(g_daMx);
+    DaEntry& e = g_da[g_daHead]; g_daHead = (g_daHead + 1) % 8;
+    e.t = t; e.dy = dy; e.dp = dp; e.used = false;
+    XMStoreFloat4x4(&e.T, T); XMStoreFloat4x4(&e.Ti, XMMatrixInverse(nullptr, T));
+    const float* v = (const float*)(cam + 0x2D4); e.v[0] = v[0]; e.v[1] = v[1]; e.v[2] = v[2]; e.v[3] = v[8]; e.v[4] = v[9]; e.v[5] = v[10];
+}
+// At present: which turn the presented frame was drawn with; the game's own camera of that frame.
+static void resolveDrawAhead() {
+    memcpy(g_camViG, g_camVi, 64); memcpy(g_camVG, g_camV, 64); g_daFrameYaw = g_daFramePitch = 0;
+    if (!g_daHooked) return;
+    std::lock_guard<std::mutex> lk(g_daMx);
+    const float m[6] = {g_camV[0], g_camV[1], g_camV[2], g_camV[8], g_camV[9], g_camV[10]};
+    auto matches = [&](const DaEntry& e) { if (e.t <= 0) return false; for (int i = 0; i < 6; i++) if (fabsf(m[i] - e.v[i]) >= 2e-4f) return false; return true; };
+    int nMatch = 0; for (int k = 0; k < 8; k++) nMatch += matches(g_da[k]);
+    for (int k = 0; k < 8; k++) {
+        DaEntry& e = g_da[(g_daHead + 7 - k) % 8];
+        if (!matches(e)) continue;
+        // (time from hand-over to present: only measurable while the camera moves, when one entry alone matches)
+        if (!e.used && nMatch == 1) { e.used = true; double age = nowMs() - e.t; if (age >= 0 && age < 100) g_daLeadMs += (age - g_daLeadMs) * 0.1; }
+        if (e.dy != 0 || e.dp != 0) {
+            XMStoreFloat4x4((XMFLOAT4X4*)g_camViG, XMLoadFloat4x4((XMFLOAT4X4*)g_camVi) * XMLoadFloat4x4(&e.Ti));
+            XMStoreFloat4x4((XMFLOAT4X4*)g_camVG, XMLoadFloat4x4(&e.T) * XMLoadFloat4x4((XMFLOAT4X4*)g_camV));
+            g_daFrameYaw = e.dy; g_daFramePitch = e.dp;
+        }
+        { static int dbg; if (S.drawAheadDebug && (++dbg % 15) == 0) logf("draw-ahead debug: present matched entry %d of %d (age %.1f ms) dy %.3f deg", k, nMatch, nowMs() - e.t, XMConvertToDegrees(e.dy)); }
+        g_daMatched++;
+        return;
+    }
+    g_daMissed++;
+}
 #include "discovery.inl"
 static bool readR8(ID3D11Texture2D* t, std::vector<uint8_t>& out) {
     if (!t) return false;
@@ -1841,23 +1981,29 @@ static void telemetry() {
         }
     }
     if (g_autoStart && !g_tele && t - g_autoStart < 100) g_autoForceTele = true;
-    if ((keyPressed(S.keyTelemetry) || g_autoForceTele) && !g_tele) {
+    bool telKey = keyPressed(S.keyTelemetry);
+    if (telKey && !g_tele && !g_autoStart && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   // Shift+F10: the scripted autotest
+        telKey = false;
+        autoBuild(); g_autoUsedX = g_autoUsedY = 0; g_autoStart = t; g_autoForceTele = true;
+        logf("autotest started from the keyboard (FPS cap %d)", S.fpsCap);
+    }
+    if ((telKey || g_autoForceTele) && !g_tele) {
         g_autoForceTele = false;
         std::wstring p = g_dir + L"JC3Reflex2_telemetry.csv";
         g_tele = _wfopen(p.c_str(), L"w");
-        if (g_tele) { fprintf(g_tele, "t_ms,frame,haveCam,captured,uiDraws,yaw,pitch,camx,camy,camz,pendX,pendY,consX,consY,lastPollAge,warped,warpYaw,warpPitch,kYaw,kPitch,qx,qy,qz,remYaw,remPitch,fpsCap,predX,actualX\n"); g_teleEnd = t + 15000; g_teleStart = t; g_dumps = 0; logf("telemetry started");
+        if (g_tele) { fprintf(g_tele, "t_ms,frame,haveCam,captured,uiDraws,yaw,pitch,camx,camy,camz,pendX,pendY,consX,consY,lastPollAge,warped,warpYaw,warpPitch,kYaw,kPitch,qx,qy,qz,remYaw,remPitch,fpsCap,predX,actualX,daYaw,daPitch,daLeadMs,actualY\n"); g_teleEnd = t + 15000; g_teleStart = t; g_dumps = 0; logf("telemetry started");
             if (g_autoStart) g_teleEnd = g_autoStart + kAutoLenMs;
             else if (displayWarpWanted() && g_seqLeft <= 0) g_seqLeft = 90; }
     }
     if (g_autoStart && g_seqLeft <= 0 && displayWarpWanted()) { static double seqFor; if (seqFor != g_autoStart && t - g_autoStart > 1850) { seqFor = g_autoStart; g_seqLeft = 90; } }
     if (g_autoStart && t - g_autoStart > kAutoLenMs + 200) { g_autoStart = 0; logf("autotest done"); }
     if (!g_tele) return;
-    float yaw = 0, pitch = 0; if (g_haveCam) yawPitchOf(g_camVi, yaw, pitch);
+    float yaw = 0, pitch = 0; if (g_haveCam) yawPitchOf(g_camViG, yaw, pitch);
     long px, py; long long cx, cy; double lp;
     { std::lock_guard<std::mutex> lk(g_mouseMx); px = g_pendX; py = g_pendY; cx = g_consumedX; cy = g_consumedY; lp = g_lastGamePoll; }
-    fprintf(g_tele, "%.3f,%llu,%d,%d,%d,%.6f,%.6f,%.3f,%.3f,%.3f,%ld,%ld,%lld,%lld,%.2f,%d,%.4f,%.4f,%.6g,%.6g,%.3f,%.3f,%.3f,%.5f,%.5f,%d,%.1f,%lld\n", t, g_frame, g_haveCam,
+    fprintf(g_tele, "%.3f,%llu,%d,%d,%d,%.6f,%.6f,%.3f,%.3f,%.3f,%ld,%ld,%lld,%lld,%.2f,%d,%.4f,%.4f,%.6g,%.6g,%.3f,%.3f,%.3f,%.5f,%.5f,%d,%.1f,%lld,%.4f,%.4f,%.2f,%lld\n", t, g_frame, g_haveCam,
             g_captured, g_uiDraws, yaw, pitch, g_camVi[12], g_camVi[13], g_camVi[14], px, py, cx, cy, t - lp, g_warpedThisFrame, g_lastWarpYawDeg,
-            g_lastWarpPitchDeg, S.yawPerCount, S.pitchPerCount, g_pivotQ.x, g_pivotQ.y, g_pivotQ.z, g_remYaw, g_remPitch, S.fpsCap, g_lastPredX, (long long)(g_actualX));
+            g_lastWarpPitchDeg, S.yawPerCount, S.pitchPerCount, g_pivotQ.x, g_pivotQ.y, g_pivotQ.z, g_remYaw, g_remPitch, S.fpsCap, g_lastPredX, (long long)(g_actualX), XMConvertToDegrees(g_daFrameYaw), XMConvertToDegrees(g_daFramePitch), g_daLeadMs, (long long)(g_actualY));
     if (t > g_teleEnd) { fclose(g_tele); g_tele = nullptr; logf("telemetry written"); }
 }
 
@@ -1963,7 +2109,7 @@ static void displayRateLoop(IDXGISwapChain* sc) {
     waitUntil(deadline);
     frameStart = deadline;
     static double lastLog;
-    if (nowMs() - lastLog > 5000) { logf("display-rate warp: %d Hz display, %d fps cap, extra presents in the last second %d", displayHz(), S.fpsCap, g_extraPerSec); lastLog = nowMs(); }
+    if (nowMs() - lastLog > 5000) { logf("display-rate warp: %d Hz display, %d fps cap, extra presents in the last second %d; draw-ahead %s: turned %d, frames matched %d, unmatched %d, hand-over to present %.1f ms", displayHz(), S.fpsCap, g_extraPerSec, drawAheadWanted() ? "active" : "standby", g_daTurned.load(), g_daMatched.load(), g_daMissed.load(), g_daLeadMs); lastLog = nowMs(); }
 }
 void jc3PresentBefore(IDXGISwapChain* sc, UINT flags) {
     if (sc != g_sc && !g_sc) g_sc = sc;
@@ -1993,7 +2139,10 @@ void jc3PresentBefore(IDXGISwapChain* sc, UINT flags) {
         traceFrame();
         viewProbeFrame();
         drawAheadTestFrame();
-        if (g_haveCam) { calibrationAndPivotUpdate(); g_lastCamT = nowMs(); }
+        injectKeyFrame();
+        { static double lc; double tn = nowMs(); if (tn - lc > 300) { lc = tn; std::wstring f = g_dir + L"JC3Reflex2_shot.txt";
+            if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES && g_uiSrc) { DeleteFileW(f.c_str()); dumpTexture(g_uiSrc, L"JC3Reflex2_shot.bmp"); } } }
+        if (g_haveCam) { resolveDrawAhead(); calibrationAndPivotUpdate(); g_lastCamT = nowMs(); }
         g_presentCallT = nowMs();
         sampleMouseEarly();
         trackBatch();
@@ -2138,6 +2287,7 @@ void jc3Device(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         ad->Release(); dx->Release();
     }
     MH_EnableHook(MH_ALL_HOOKS);
+    if (S.drawAhead) g_daHookedEarly = g_daHooked = installCamFinalizeHook();
     g_nvapi = NvAPI_Initialize() == NVAPI_OK;
     logf("NVAPI %s", g_nvapi ? "ok" : "unavailable");
     ngxInit();
