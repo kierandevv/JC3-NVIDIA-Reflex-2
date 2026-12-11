@@ -1,0 +1,12 @@
+deps/
+build/
+*.dll
+*.asi
+*.addon64
+*.csv
+*.bmp
+*.r32
+*.ppm
+dumps/
+replay/
+finals-reflex2/
