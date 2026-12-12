@@ -60,6 +60,7 @@ struct Settings {
     float lookAheadMs = 38.f;    // prediction lead (input-level look-ahead)
     bool drawAhead = true;       // turn the renderer's copy of the camera instead of feeding the game predicted counts
     float drawAheadMaxDeg = 12.f;
+    float drawAheadVelocity = 0.f;  // share of hand speed x (hand-over -> present) added on top; measured to overshoot
     bool drawAheadDebug = false;
     float accelWeight = 0.75f;   // acceleration term in the prediction
     int keyLookAhead = VK_F3;
@@ -108,7 +109,7 @@ static void loadSettings() {
     S.keyDetails = iniI(L"KeyDetails", VK_F5); S.keyTelemetry = iniI(L"KeyTelemetry", VK_F10);
     S.keyFpsCap = iniI(L"KeyFpsCap", VK_F9); S.fpsCap = iniI(L"FpsCap", 0);
     S.pivotDistance = iniF(L"PivotDistance", 0); S.maxWarpDeg = iniF(L"MaxWarpDegrees", 25); S.strength = std::clamp(iniF(L"Strength", 1.f), 0.f, 1.f);
-    S.characterMask = iniI(L"CharacterMask", 1) != 0; S.lookAhead = std::clamp(iniF(L"LookAhead", 1.f), 0.f, 1.5f); S.lookAheadAuto = iniI(L"LookAheadAuto", 0) != 0; S.lookAheadMs = std::clamp(iniF(L"LookAheadMs", 38.f), 0.f, 80.f); S.accelWeight = std::clamp(iniF(L"LookAheadAccel", 0.75f), 0.f, 2.f); S.drawAhead = iniI(L"DrawAhead", 1) != 0; S.drawAheadDebug = iniI(L"DrawAheadDebug", 0) != 0; S.drawAheadMaxDeg = std::clamp(iniF(L"DrawAheadMaxDegrees", 12.f), 1.f, 30.f); g_extraLeadMs = std::clamp(iniF(L"LookAheadExtraMs", 8.f), 0.f, 15.f); S.keyLookAhead = iniI(L"KeyLookAhead", VK_F3); S.blockKeysFromGame = iniI(L"HideHotkeysFromGame", 0) != 0; S.inpaint = iniI(L"Inpaint", 1) != 0; S.edgeBand = iniI(L"EdgeBand", 1) != 0; S.discovery = iniI(L"Discovery", 0) != 0; S.historyFill = iniI(L"HistoryFill", 1) != 0; S.stencilMask = iniI(L"StencilMask", 1) != 0; S.smoothMs = std::clamp(iniF(L"MouseSmoothMs", 12.f), 0.f, 40.f); S.maskGrowPx = std::clamp(iniF(L"MaskGrowPx", 6.f), 0.f, 16.f); S.displayWarp = iniI(L"DisplayRateWarp", 1) != 0; S.forceScatter = iniI(L"ForceScatterPath", 1) != 0; S.holdOnStop = iniI(L"HoldOnStop", 1) != 0; S.displayHz = iniI(L"DisplayHz", 0); S.leadBiasMs = std::clamp(iniF(L"LeadBiasMs", 4.f), -10.f, 10.f); S.keyInpaint = iniI(L"KeyInpaint", VK_F4); S.keyStrength = iniI(L"KeyStrength", VK_F11); S.overlayScale = iniF(L"OverlayScale", 1.4f);
+    S.characterMask = iniI(L"CharacterMask", 1) != 0; S.lookAhead = std::clamp(iniF(L"LookAhead", 1.f), 0.f, 1.5f); S.lookAheadAuto = iniI(L"LookAheadAuto", 0) != 0; S.lookAheadMs = std::clamp(iniF(L"LookAheadMs", 38.f), 0.f, 80.f); S.accelWeight = std::clamp(iniF(L"LookAheadAccel", 0.75f), 0.f, 2.f); S.drawAhead = iniI(L"DrawAhead", 1) != 0; S.drawAheadDebug = iniI(L"DrawAheadDebug", 0) != 0; S.drawAheadMaxDeg = std::clamp(iniF(L"DrawAheadMaxDegrees", 12.f), 1.f, 30.f); S.drawAheadVelocity = std::clamp(iniF(L"DrawAheadVelocity", 0.f), 0.f, 1.5f); g_extraLeadMs = std::clamp(iniF(L"LookAheadExtraMs", 8.f), 0.f, 15.f); S.keyLookAhead = iniI(L"KeyLookAhead", VK_F3); S.blockKeysFromGame = iniI(L"HideHotkeysFromGame", 0) != 0; S.inpaint = iniI(L"Inpaint", 1) != 0; S.edgeBand = iniI(L"EdgeBand", 1) != 0; S.discovery = iniI(L"Discovery", 0) != 0; S.historyFill = iniI(L"HistoryFill", 1) != 0; S.stencilMask = iniI(L"StencilMask", 1) != 0; S.smoothMs = std::clamp(iniF(L"MouseSmoothMs", 12.f), 0.f, 40.f); S.maskGrowPx = std::clamp(iniF(L"MaskGrowPx", 6.f), 0.f, 16.f); S.displayWarp = iniI(L"DisplayRateWarp", 1) != 0; S.forceScatter = iniI(L"ForceScatterPath", 1) != 0; S.holdOnStop = iniI(L"HoldOnStop", 1) != 0; S.displayHz = iniI(L"DisplayHz", 0); S.leadBiasMs = std::clamp(iniF(L"LeadBiasMs", 4.f), -10.f, 10.f); S.keyInpaint = iniI(L"KeyInpaint", VK_F4); S.keyStrength = iniI(L"KeyStrength", VK_F11); S.overlayScale = iniF(L"OverlayScale", 1.4f);
     S.yawPerCount = iniF(L"YawPerCount", 0); S.pitchPerCount = iniF(L"PitchPerCount", 0); S.calibrated = iniI(L"Calibrated", 0);
     // (measured on every recording: about -0.0013 rad per count on both axes; a saved value far from that is a bad
     // calibration, and the default is safer)
@@ -1807,6 +1808,10 @@ static void tuneLead() {
 // Each turn is remembered with the view matrix it produced; at present the frame's turn is found by that view.
 struct DaEntry { double t; XMFLOAT4X4 T, Ti; float dy, dp, v[6]; bool used; };
 static DaEntry g_da[8]; static int g_daHead; static std::mutex g_daMx;
+// The turn the previous hand-over applied. The camera keeps last frame's world and view (0x14, 0x394; copied from
+// 0x54 and 0x2D4 by the game, unturned) for TAA, motion vectors and temporal shadows. They must carry the turn that
+// frame was actually drawn with, or every change of turn (start, stop, reversal) misaligns history: ghosting.
+static XMFLOAT4X4 g_daPrevT = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 static void drawAheadAtHandover(uint8_t* cam) {
     double t = nowMs();
     XMFLOAT4X4 w; memcpy(&w, cam + 0x14, 64);
@@ -1817,7 +1822,7 @@ static void drawAheadAtHandover(uint8_t* cam) {
         std::lock_guard<std::mutex> lk(g_mouseMx);
         if (t - g_lastGamePoll < 120) {   // the game is reading the mouse (not a menu, map or cutscene)
             double vx, vy; handSlope(t, 12.0, vx, vy);
-            double L = std::clamp(g_daLeadMs, 0.0, 60.0) * S.lookAhead;
+            double L = std::clamp(g_daLeadMs, 0.0, 60.0) * S.drawAheadVelocity;
             double px = (double)g_actualX + vx * L - (double)g_consumedX, py = (double)g_actualY + vy * L - (double)g_consumedY;
             float remY, remP;   // the newest batch's share the game camera has not turned yet
             if (g_batchSeq != g_batchSeen) { remY = S.yawPerCount * g_batchX; remP = S.pitchPerCount * g_batchY; }
@@ -1830,6 +1835,14 @@ static void drawAheadAtHandover(uint8_t* cam) {
         }
     }
     XMMATRIX T = XMMatrixIdentity();
+    {   // last frame's camera (history) gets last frame's turn
+        XMMATRIX Tp = XMLoadFloat4x4(&g_daPrevT);
+        if (!XMMatrixIsIdentity(Tp)) {
+            XMMATRIX Tpi = XMMatrixInverse(nullptr, Tp);
+            { XMFLOAT4X4 m; memcpy(&m, cam + 0x14, 64); XMStoreFloat4x4(&m, XMLoadFloat4x4(&m) * Tp); memcpy(cam + 0x14, &m, 64); }
+            { XMFLOAT4X4 m; memcpy(&m, cam + 0x394, 64); XMStoreFloat4x4(&m, Tpi * XMLoadFloat4x4(&m)); memcpy(cam + 0x394, &m, 64); }
+        }
+    }
     if (dy != 0 || dp != 0) {
         XMMATRIX Rr = XMLoadFloat4x4(&w); Rr.r[3] = XMVectorSet(0, 0, 0, 1);
         XMVECTOR pos = XMVectorSet(w._41, w._42, w._43, 1);
@@ -1838,10 +1851,11 @@ static void drawAheadAtHandover(uint8_t* cam) {
         T = XMMatrixTranslationFromVector(XMVectorNegate(XMVectorSetW(piv, 0))) * XMMatrixRotationAxis(right, dp) * XMMatrixRotationY(dy) *
             XMMatrixTranslationFromVector(XMVectorSetW(piv, 0));
         XMMATRIX Ti = XMMatrixInverse(nullptr, T);
-        for (int o : {0x14, 0x54, 0x94, 0xD4}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, XMLoadFloat4x4(&m) * T); memcpy(cam + o, &m, 64); }
-        for (int o : {0x214, 0x2D4, 0x394}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, Ti * XMLoadFloat4x4(&m)); memcpy(cam + o, &m, 64); }
+        for (int o : {0x54, 0x94, 0xD4}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, XMLoadFloat4x4(&m) * T); memcpy(cam + o, &m, 64); }
+        for (int o : {0x214, 0x2D4}) { XMFLOAT4X4 m; memcpy(&m, cam + o, 64); XMStoreFloat4x4(&m, Ti * XMLoadFloat4x4(&m)); memcpy(cam + o, &m, 64); }
         g_daTurned++;
     }
+    XMStoreFloat4x4(&g_daPrevT, T);
     std::lock_guard<std::mutex> lk(g_daMx);
     DaEntry& e = g_da[g_daHead]; g_daHead = (g_daHead + 1) % 8;
     e.t = t; e.dy = dy; e.dp = dp; e.used = false;
