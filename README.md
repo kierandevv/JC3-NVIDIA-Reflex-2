@@ -58,6 +58,7 @@ This fetches MinHook, Dear ImGui 1.90.4, NVAPI, ReShade 6.8's add-on headers and
 - `tools/lasim.py`: look-ahead simulator over recorded telemetry.
 - `tools/jcdis.py`: disassembles JustCause3.exe functions using the binary's unwind table.
 - `tools/check_shaders.py`: compiles the mod's HLSL with fxc.
+- `docs/FINDINGS.md`: what was learned, written to carry the approach to another game.
 
 ## Licence
 
